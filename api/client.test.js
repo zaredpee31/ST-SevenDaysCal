@@ -33,6 +33,27 @@ globalThis.fetch = async (url, options) => {
 const cfg = { url: 'https://model.fixture/v1', key: 'fixture', model: 'fixture-model' };
 client.bindApiClient({ enabled: () => true, buildMessages: (_ctx, prompt) => [{ role: 'system', content: 'TASK {{char}}' }, { role: 'user', content: prompt }] });
 
+test('TT marks both internal generation modes quiet and routes failure to the transport error', async t => {
+    const previousFetch = globalThis.fetch;
+    t.after(() => { delete globalThis.__TAURITAVERN__; globalThis.fetch = previousFetch; });
+    const messages = [{ role: 'user', content: 'task' }];
+    await client.postChatCompletion({ cfg, messages });
+    assert.equal(Object.hasOwn(requests.at(-1), 'type'), false);
+
+    globalThis.__TAURITAVERN__ = { abiVersion: 1 };
+    const seen = [];
+    globalThis.fetch = async (_url, options) => {
+        const body = JSON.parse(options.body);
+        seen.push([body.type, body.stream]);
+        if (body.type !== 'quiet') return new Response(JSON.stringify({ choices: [{ message: { content: 'host error shown as completion' } }] }));
+        return new Response('unavailable', { status: 502 });
+    };
+    for (const stream of [false, true]) {
+        await assert.rejects(client.postChatCompletion({ cfg: { ...cfg, stream, excludeParams: ['type'] }, messages }), error => error.status === 502);
+    }
+    assert.deepEqual(seen, [...Array(3).fill(['quiet', false]), ...Array(3).fill(['quiet', true])]);
+});
+
 test('first text dispatch inherits the QQJ effective prompt once and ignores former GouHua local fields', async () => {
     delete settings.processingPrompt;
     settings.jailbreakPrompt = 'LEGACY_LOCAL_RULE';
@@ -131,6 +152,22 @@ test('the first string system gets the prefix while multimodal and later systems
         assert.equal((JSON.stringify(sent).match(/【表达规则】/g) || []).length, 1);
         assert.deepEqual(messages, original);
     }
+});
+
+test('an explicitly requested avatar reaches the model without retaining image bytes in diagnostics', async t => {
+    const { registerChatStorageContext, getChatDiagnostics } = await import('../runtime/chat-storage.js');
+    const chat = { chatId: 'avatar-fixture', chat: [{ mes: 'fixture source' }], chatMetadata: { 'sp-store': { version: 1, data: {} } } };
+    registerChatStorageContext(() => chat);
+    t.after(() => { registerChatStorageContext(() => null); client.bindApiClient({ setLastDebugPayload() {} }); });
+    let displayed;
+    client.bindApiClient({ setLastDebugPayload: value => { displayed = value; } });
+    const avatar = { type: 'image_url', image_url: { url: 'data:image/png;base64,ZmFrZQ==' } };
+    const messages = [{ role: 'user', content: [{ type: 'text', text: '看看头像' }, avatar] }];
+    await client.postChatCompletion({ cfg, messages, diagnosticModule: 'space', redactDiagnosticImages: true });
+    assert.deepEqual(requests.at(-1).messages.at(-1).content, messages[0].content);
+    assert.match(JSON.stringify(displayed), /头像图像未写入诊断/);
+    assert.match(JSON.stringify(getChatDiagnostics()[0].attempts.space.messages), /头像图像未写入诊断/);
+    assert.doesNotMatch(JSON.stringify([displayed, chat.chatMetadata]), /ZmFrZQ/);
 });
 
 test('JSON tasks retain machine instructions, quoted expressions and the exact returned structure', async () => {
